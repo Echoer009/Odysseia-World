@@ -1,0 +1,24 @@
+# syntax=docker/dockerfile:1
+# Build stage: bundle the pinned official Discord Embedded App SDK for the Activity browser client.
+# Produces world-sdk.js (ESM, default export -> DiscordSDK) served from the static allowlist.
+FROM oven/bun:1.3.14-alpine AS world-sdk-build
+WORKDIR /sdk
+RUN printf 'export { DiscordSDK } from "@discord/embedded-app-sdk";\nexport { DiscordSDK as default } from "@discord/embedded-app-sdk";\n' > entry.js \
+ && bun add --ignore-scripts --exact @discord/embedded-app-sdk@2.4.1 \
+ && bun build entry.js --outfile world-sdk.js --format esm --minify --target browser
+
+FROM oven/bun:1.3.14-alpine AS runtime
+WORKDIR /app
+ENV NODE_ENV=production \
+    HOST=0.0.0.0 \
+    PORT=3162
+
+COPY *.js world.html style.css ./
+COPY clouds.png ./
+COPY --from=world-sdk-build /sdk/world-sdk.js ./world-sdk.js
+RUN rm -f *.test.js
+USER bun
+EXPOSE 3162
+HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \
+  CMD wget -q -O /dev/null "http://127.0.0.1:${PORT}/health" || exit 1
+CMD ["bun", "world-server.js"]
