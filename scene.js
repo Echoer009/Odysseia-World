@@ -841,7 +841,7 @@ export function projection(w,h){
   const bend=camera.night?1:t<.002?0:t*t*(3-2*t)
   view={...camera,s,c,p,q,ox,oy,cx,cy,bend,eye:0,pick,project,visibleModel}
   if(bend){
-   const base=h*.95/bend
+   const base=(h-2*(camera.frameInset??0))*.95/bend
    const focal=camera.boomLimit?min(base,camera.boomLimit*zoom):base,radius=focal/zoom,height=camera.height??26
    // Round the transition onto the minimum camera height; a hard max
    // abruptly stops the boom while the player is still dragging.
@@ -1059,7 +1059,14 @@ if(typeof self!=='undefined' && typeof document==='undefined' && typeof self.pos
   }
   if(!gpu)raster.render(camera,cache,depth)
   if(camera.relief)meadow.drawSlopes(projection(w,h).set(camera),w,h,world.terrain,cache,depth)
-  self.postMessage({backend:gpu?'webgl2':'cpu',camera,cache,depth,cost:performance.now()-start,lamps:init?raster.lamps:null},[cache.buffer,depth.buffer])
+  const transfer=[cache.buffer,depth.buffer]
+  let lighting=null
+  if(map==='world'&&camera.v< -450&&camera.sleepLighting){
+   lighting=data.lighting??new Uint8Array(w*h)
+   sleepLightMap(lighting,projection(w,h).set(camera),depth,w,h,space.HOME.x,space.HOME.z)
+   transfer.push(lighting.buffer)
+  }
+  self.postMessage({backend:gpu?'webgl2':'cpu',camera,cache,depth,lighting,cost:performance.now()-start,lamps:init?raster.lamps:null},transfer)
  }
 }
 
@@ -1225,6 +1232,7 @@ export function scene(canvas,map='grove',style='classic',reviewFaces=false,revie
   (x,z)=>(z< -512?1:meadow.cover(x,z))*space.fieldGrowth(x,z+space.FIELD),{
    season:environment.season,height:(x,z)=>space.hill(x,z+space.FIELD),length:z=>.37+.63*space.ramp((z+space.FIELD-1650)/1050)
   }):null
+ let meadowSource,meadowView
  let nature=isDay(map)?daylightLayer(map,w,h,pixels):plants
  let shown,engine,disposed=false
  let lightsOut,lightingTime,lightMap,lightView
@@ -1258,6 +1266,43 @@ export function scene(canvas,map='grove',style='classic',reviewFaces=false,revie
    pixels[i]=rgb(r+t*(5+.17*r+.54*blue-r),g+t*(10+.22*g+.79*blue-g),b+t*(23+.37*b+blue-b))
   }
  }
+ // At the normal orthographic pitch walking is an integer translation of
+ // the same static scene. Keep a small overscan for both color and occlusion.
+ const inset=continuous?16:0
+ let background
+ function crop(camera,dx,dz){
+  const stride=w+2*inset,offset=(inset+dz)*stride+inset+dx
+  cache??=new Uint32Array(w*h)
+  depth??=new Float32Array(w*h)
+  const colors=background.cache,distances=background.depth
+  for(let row=0,out=0;row<h;row++){
+   let src=offset+row*stride
+   for(let end=out+w;out<end;out++,src++){
+    cache[out]=colors[src];depth[out]=distances[src]
+   }
+  }
+  shown=set(camera);({zoom,yaw,pitch}=shown);ready=true
+  if(background.lighting){
+   lightMap??=new Uint8Array(w*h)
+   for(let row=0,out=0;row<h;row++){
+    let src=offset+row*stride
+    for(let end=out+w;out<end;out++)lightMap[out]=background.lighting[src++]
+   }
+   lightView=shown
+  }
+ }
+ function panWithinBackground(camera){
+  const a=background?.camera
+  if(!a||!shown||shown.focal||a.pitch!==camera.pitch||a.yaw!==camera.yaw||a.zoom!==camera.zoom||
+   a.privateBath!==camera.privateBath||a.season!==camera.season||a.altitude!==camera.altitude)return false
+  const dx=camera.panX-a.panX,dy=camera.panY-a.panY
+  const distance=max(Math.abs(dx),Math.abs(dy))
+  if(distance>inset||!Number.isInteger(dx)||!Number.isInteger(dy))return false
+  crop(camera,dx,dy)
+  // Start the next render early but keep scrolling until it arrives.
+  if(!busy&&distance>=inset*.6)requestWorld()
+  return true
+ }
  function show(frame){
   if(cache)spare={cache,depth}
   cache=frame.cache;depth=frame.depth;lamps=frame.lamps??lamps
@@ -1273,6 +1318,7 @@ export function scene(canvas,map='grove',style='classic',reviewFaces=false,revie
    if(!land.objects)Object.assign(land,environment.provence())
    return
   }
+  background=null;spare=null
   sync=rasterizer(w,h,map,null,relief,environment?.season)
   lamps=sync.lamps
  }
@@ -1284,7 +1330,17 @@ export function scene(canvas,map='grove',style='classic',reviewFaces=false,revie
     worker.onerror=fallback
     worker.onmessage=({data})=>{
      if(disposed)return
-     busy=false;show(data)
+     busy=false
+     if(inset){
+      if(background)spare={cache:background.cache,depth:background.depth,lighting:background.lighting}
+      background=data;lamps=data.lamps??lamps
+      canvas.dataset.renderer=data.backend
+      delete data.camera.frameInset
+      const exact=same(data.camera,desired)
+      if(!exact&&data.camera.pitch===shown?.pitch&&panWithinBackground(desired))return
+      crop(data.camera,0,0)
+      if(exact)return
+     }else show(data)
      // Send only the newest pose accumulated while the GPU was working.
      // Do not wait another animation frame to start its projection.
      if(!same(shown,desired))requestWorld()
@@ -1306,13 +1362,17 @@ export function scene(canvas,map='grove',style='classic',reviewFaces=false,revie
  const same=(a,b)=>a&&a.privateBath===b.privateBath&&a.boomLimit===b.boomLimit&&a.height===b.height&&a.zoom===b.zoom&&a.yaw===b.yaw&&a.pitch===b.pitch&&a.panX===b.panX&&a.panY===b.panY&&a.u===b.u&&a.v===b.v&&a.altitude===b.altitude
  function requestWorld(){
   busy=true
-  worker.postMessage({w,h,map,camera:desired,...spare},spare?[spare.cache.buffer,spare.depth.buffer]:[])
+  const camera=inset?{...desired,frameInset:inset}:desired
+  const transfer=spare?[spare.cache.buffer,spare.depth.buffer]:[]
+  if(spare?.lighting)transfer.push(spare.lighting.buffer)
+  worker.postMessage({w:w+2*inset,h:h+2*inset,map,camera,...spare},transfer)
   spare=null
  }
  function update(camera,time,players,burst){
   if(!same(desired,camera)){desired={...camera}}
-  if(busy)return // Back pressure: never build a queue of obsolete camera angles.
   if(!engine&&same(shown,desired))return
+  if(background&&panWithinBackground(desired))return
+  if(busy)return // Back pressure: never build a queue of obsolete camera angles.
   if(night&&!worker){
    shown=set(desired);({zoom,yaw,pitch}=shown);ready=true
    if(land)drawHills(shown,land,hills,cache,depth)
@@ -1726,7 +1786,7 @@ export function scene(canvas,map='grove',style='classic',reviewFaces=false,revie
   if(current.held)players=players.filter(p=>!p.carried)
   const dim=(indoor||continuous)?bedroomLight(time,npc.kind==='sleep'&&npc.spot==='bed'):0
   const closed=(indoor||continuous)&&npc.kind==='bath'
-  if(indoor||continuous)camera={...camera,privateBath:closed}
+  if(indoor||continuous)camera={...camera,privateBath:closed,sleepLighting:dim>0}
   update(camera,time,players,burst)
   if((indoor||continuous)&&closed&&(!ready||!shown.privateBath)){
    // Never composite a stale cutaway while the worker replaces its frame.
@@ -1740,7 +1800,12 @@ export function scene(canvas,map='grove',style='classic',reviewFaces=false,revie
    nature=shown.v>750?grass:null
    if(nature){
     const offset=space.FIELD,shift=shown.q*shown.c*offset
-    const local={...shown,v:shown.v-offset,z:shown.z-offset,ox:shown.ox-shown.zoom*shown.s*offset,oy:shown.oy+shown.zoom*shown.p*shown.c*offset,eye:shown.eye-shift,worldMeadow:true}
+    // Grass roots are projected once per displayed terrain frame, not per wind tick.
+    if(meadowSource!==shown){
+     meadowSource=shown
+     meadowView={...shown,v:shown.v-offset,z:shown.z-offset,ox:shown.ox-shown.zoom*shown.s*offset,oy:shown.oy+shown.zoom*shown.p*shown.c*offset,eye:shown.eye-shift,worldMeadow:true}
+    }
+    const local=meadowView
     const localProject=(x,y,z)=>{const [a,b,d,k]=project(x,y,z+offset);return [a,b,d-shift,k]}
     const buf=nature.depth
     for(let i=0;i<depth.length;i++)buf[i]=depth[i]-shift

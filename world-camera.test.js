@@ -55,3 +55,49 @@ test('walking through the continuous world translates the view without reframing
   if(before===undefined)delete globalThis.Image;else globalThis.Image=before
  }
 },15000)
+
+test('walking tracks immediately inside the worker margin, without reusing a private or rotated view',async()=>{
+ await loadContinuous()
+ const image=globalThis.Image,WorkerClass=globalThis.Worker
+ let renders=0,frame
+ globalThis.Image=class {}
+ globalThis.Worker=class extends WorkerClass{
+  postMessage(data,transfer){renders++;super.postMessage(data,transfer)}
+ }
+ const width=280,height=606
+ const ctx={createImageData:()=>({data:new Uint8ClampedArray(width*height*4)}),putImageData:im=>frame=im.data}
+ const canvas={width,height,dataset:{},ownerDocument:true,getContext:()=>ctx}
+ let view
+ try{
+  const now=Date.parse('2026-12-25T02:30:00+08:00')
+  view=cameraRig(canvas,'world','classic',false,false,{period:'local',weather:'clear',ground:worldHeight,worldTime:()=>now})
+  const p={u:12,v:114,local:true,id:1,facing:0},camera={pitch:.705,zoom:1.25,yaw:0}
+  const guest={x:-238,z:-1550,kind:'idle',posture:'stand',phase:10,turn:0}
+  const draw=()=>view.draw(camera,2,[p],0,90,2,guest)
+  async function settle(){
+   for(let n=0;n<600;n++){
+    if(draw()&&view.ready&&Math.abs(view.yaw-camera.yaw)<1e-6&&Math.abs(view.project(p.u,0,p.v)[0]-width/2)<=1)return Bun.hash(frame)
+    await Bun.sleep(10)
+   }
+   throw Error('view never settled')
+  }
+  const first=await settle(),count=renders,center=view.project(p.u,0,p.v)
+  for(let i=0;i<6;i++){
+   p.u++;p.v++;expect(draw()).toBe(true)
+   const pos=view.project(p.u,0,p.v)
+   expect(Math.abs(pos[0]-center[0])).toBeLessThanOrEqual(1)
+   expect(Math.abs(pos[1]-center[1])).toBeLessThanOrEqual(1)
+  }
+  expect(renders).toBe(count);expect(Bun.hash(frame)).not.toBe(first)
+  camera.yaw=.34;camera.pitch=.22;await settle()
+  const k=view.project(p.u,26,p.v)[3]
+  expect(k).toBeCloseTo(camera.zoom,4)
+  p.u=-202;p.v=-1514;camera.pitch=.77;camera.yaw=.15;guest.kind='bath'
+  expect(draw()).toBe(false);const closed=await settle()
+  guest.kind='idle';expect(draw()).toBe(false);expect(await settle()).not.toBe(closed)
+  guest.kind='bath';expect(draw()).toBe(false);expect(await settle()).toBe(closed)
+ }finally{
+  view?.dispose();globalThis.Worker=WorkerClass
+  if(image===undefined)delete globalThis.Image;else globalThis.Image=image
+ }
+},20000)

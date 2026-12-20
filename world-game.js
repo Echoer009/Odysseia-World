@@ -45,10 +45,12 @@ function teleport(place){
 }
 let renderedSeason
 function resize(){
- renderedSeason=seasonAt(worldNow())
+ const season=seasonAt(worldNow())
  const ratio=min(1,Math.sqrt(170000/(innerWidth*innerHeight)),max(296/innerHeight,295/innerWidth))
- view?.dispose()
  const width=max(1,round(innerWidth*ratio)),height=max(1,round(innerHeight*ratio))
+ if(view&&renderedSeason===season&&canvas.width===width&&canvas.height===height)return
+ renderedSeason=season
+ view?.dispose()
  // Retain the last complete frame while a seasonal replacement is baking.
  if(canvas.width!==width)canvas.width=width
  if(canvas.height!==height)canvas.height=height
@@ -241,7 +243,7 @@ function controls(){
   if(pointers.size>1&&pinch){zoom(pinch.zoom*span()/max(1,pinch.span));return}
   if(!drag)return
   const dx=e.clientX-drag.x,dy=e.clientY-drag.y
-  if(hypot(dx,dy)<5&&!drag.moved)return
+  if(!drag.moved&&hypot(dx,dy)<(e.pointerType==='touch'?10:5))return
   drag.moved=true;goal.yaw=drag.yaw-dx*.006;goal.pitch=clamp(drag.pitch+dy*1.65/innerHeight,-.28,1.5)
  }
  canvas.onpointercancel=canvas.onlostpointercapture=e=>{if(pointers.delete(e.pointerId)){release(e.pointerId,true);drag=pinch=null}}
@@ -276,7 +278,8 @@ function move(dt,ms,now){
 }
 function label(tag,x,z,rise){
  const [i,j,d,k=camera.zoom]=view.project(x,0,z)
- tag.hidden=!(i>=0&&i<canvas.width&&j>0&&j<canvas.height+80&&view.visible(i,j,d))
+ const hidden=!(i>=0&&i<canvas.width&&j>0&&j<canvas.height+80&&view.visible(i,j,d))
+ if(tag.hidden!==hidden)tag.hidden=hidden
  if(!tag.hidden){tag.style.left=i*innerWidth/canvas.width+'px';tag.style.top=(j-rise*k)*innerHeight/canvas.height+'px'}
 }
 function tick(ms){
@@ -301,7 +304,7 @@ function tick(ms){
    const dx=p.x-p.u,dz=p.z-p.v,dist=hypot(dx,dz),f=dist>100?1:1-Math.exp(-dt*21)
    p.moving=dist>.1;if(p.moving)p.heading=Math.atan2(dx,dz)
    p.u+=dx*f;p.v+=dz*f
-   if(hypot(p.u-me.u,p.v-me.v)>910){p.tag.hidden=true;continue}
+   if(hypot(p.u-me.u,p.v-me.v)>910){if(!p.tag.hidden)p.tag.hidden=true;continue}
   }
   turnPlayer(p,dt);stepHop(p,dt)
   const animated=sampleFlight(p,now)
